@@ -3,7 +3,20 @@ never test_public, examples_labeled or Fashionpedia val2020.
 
     python scripts/diag_segb.py --data D --runs_dir D/../runs_segb --ref S6_base S6_coco0 S6_lam2 ...
     python scripts/diag_segb.py --data D --runs_dir R --ref baseline S6_base          # final CNN (800, no flip) vs B
-    add --loc to run the localisation pass (GPU, needs best.pt; cached in <run>/loc_{holdout,val}.npz)
+    add --loc to run the localisation pass (GPU, needs best.pt)
+Localisation caches (2026-11-28): <run>/loc_{split}.<key>.npz (CNN: <data>/baseline/). The key hashes the checkpoint,
+k settings, resize, padding / canvas rule, image and GT-mask files, localisation code, Grad-CAM settings and the image
+decoder (Pillow version, JPEG library and its version: different decoders give different pixels); a cache is reused
+only when its stored metadata equals the current one. Device / precision / other versions are recorded, not compared.
+Final evaluation runs on the server (gpu-server-b); do not compare numbers computed on another decoder with it.
+Older loc_{split}.npz files carry no metadata: they are never reused and never overwritten.
+
+Primary metrics (user, 2026-11-28; fixed for results not yet seen, val leads the interpretation): macro F1 @0.5
+(final task), confWG_AP (goal), micro AP and loc_topk (must hold), small-garment recall at 0.5 AND at the run's own
+threshold (known weakness), with the pooled small-garment AP / precision at fixed recall. Everything else is
+exploratory. Caveats of every *: no multiple-comparison correction, thresholds fixed inside the bootstrap, rare
+classes can vanish from a resample (macro AP skips them, macro F1 counts them 0), seed variation not included.
+The automatic reject rule is unchanged.
 
 Metrics (each run vs the reference, paired image bootstrap 1000, 95%; * = CI excludes 0):
 Verdict (user 2026-11-23; design goals 1 location, 2 small objects, 3 confusables; performance goal 1 = confusables):
@@ -27,6 +40,8 @@ The final CNN ("baseline") has no seg map: its localisation uses Grad-CAM of sta
 scripts/infer_hires_extra.py (800, no flip, like holdout / val).
 """
 import argparse
+import hashlib
+import inspect
 import json
 import math
 import os
@@ -44,6 +59,8 @@ GROUPS = {"upper": [0, 1, 2, 3, 4, 5, 9], "lower+dress": [6, 7, 8, 10, 11], "hea
 SMALL = 0.005
 CROWD_MIN_POS = 10
 NONINF = -0.03   # micro AP margin, user 2026-11-23 (was -0.002)
+PRIMARY = ("macroF1_05", "confWG_AP", "microAP", "loc_topk", "small_recall05", "small_recall", "small_AP")
+PR_RECALLS = (0.5, 0.7, 0.8, 0.9)
 SPLITS = ("holdout", "val", "crowd", "neg_holdout")
 
 
@@ -98,6 +115,26 @@ def small_ranks(y, s, small):
     return r
 
 
+def macro_f1(y, p, t=0.5):
+    """Mean F1 over all classes at threshold t (>=); a class with no positive and no prediction counts 0."""
+    q = p >= t
+    tp = (q & y).sum(0).astype(float)
+    return float(np.mean(2 * tp / np.maximum(q.sum(0) + y.sum(0), 1)))
+
+
+def small_pr(y, p, small):
+    """Pooled over classes: small positives against all negatives of every class (larger positives left out).
+    -> (AP, {recall level: highest precision at recall >= level})."""
+    keep = ~y | small
+    t, s = small[keep], p[keep]
+    if not t.any():
+        return np.nan, {r: np.nan for r in PR_RECALLS}
+    t = t[np.argsort(-s, kind="stable")]
+    tp = np.cumsum(t)
+    prec, rec = tp / np.arange(1, len(t) + 1), tp / tp[-1]
+    return ap1(small[keep], p[keep]), {r: float(prec[rec >= r].max()) for r in PR_RECALLS}
+
+
 # ---------------------------------------------------------------- loading
 def load_preds(runs_dir, data, run, split):
     if run == "baseline":                       # crowd / neg from scripts/infer_hires_extra.py
@@ -133,24 +170,126 @@ def load_masks(data, split, names):
     return masks, area
 
 
+# ---------------------------------------------------------------- localisation cache
+LOC_CACHE_VERSION = 2
+B_PADDING = "each image alone, padded to its own size rounded up to 32 (no fixed canvas)"
+CNN_PADDING = "each image alone, padded to the fixed canvas of its orientation (train_hires.canvas at test_short)"
+CNN_CAM = {"maps": "backbone stages -2 and -1", "weights": "gradient of the class logit, mean over the whole padded map",
+           "per_stage": "ReLU of the weighted channel sum", "upsample": "bilinear, align_corners=False, to padded / 4",
+           "combine": "plain sum, no normalisation", "topk_ties": "numpy argpartition order"}
+
+
+def sha_files(paths):
+    """sha256 over (file name, content) of every path in order; a missing file is recorded as missing."""
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(os.path.basename(p).encode() + b"\0")
+        if not os.path.exists(p):
+            h.update(b"<missing>")
+            continue
+        with open(p, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def sha_code(function, files):
+    return hashlib.sha256((inspect.getsource(function) + sha_files([os.path.join(ROOT, f) for f in files])
+                           ).encode()).hexdigest()
+
+
+def decoder_info():
+    """Pillow and the JPEG library that decodes the evaluation images."""
+    import PIL
+    from PIL import features
+    turbo = bool(features.check_feature("libjpeg_turbo"))
+    return {"pillow": PIL.__version__, "jpeg_library": "libjpeg-turbo" if turbo else "libjpeg",
+            "jpeg_version": str(features.version_feature("libjpeg_turbo") if turbo else features.version("jpg"))}
+
+
+def environment(device, precision):
+    """Recorded with every cache and report (not compared): where and with which libraries it was computed."""
+    import platform
+    from importlib.metadata import PackageNotFoundError, version
+    env = {"host": platform.node(), "platform": platform.platform(), "python": platform.python_version(),
+           "device": device, "precision": precision, **decoder_info()}
+    for name in ("torch", "torchvision", "timm", "numpy", "scipy", "opencv-python-headless", "opencv-python"):
+        try:
+            env[name] = version(name)
+        except PackageNotFoundError:
+            pass
+    if device == "cuda":
+        import torch
+        env.update(cuda=torch.version.cuda, cudnn=torch.backends.cudnn.version(),
+                   gpu=torch.cuda.get_device_name(0))
+    return env
+
+
+def loc_meta(kind, ckpt, ratio, min_k, resize, padding, data, split, names, code, cam=None):
+    """Everything that changes the cached values. All entries must match for a cache to be reused."""
+    root = os.path.join(data, "holdout" if split == "holdout" else "val", "images")
+    return {"version": LOC_CACHE_VERSION, "kind": kind, "split": split, "checkpoint_sha256": sha_files([ckpt]),
+            "k": {"ratio": [float(v) for v in ratio], "min_k": int(min_k)}, "resize": resize, "padding": padding,
+            "n_images": len(names), "images_sha256": sha_files([os.path.join(root, n) for n in names]),
+            "masks_sha256": sha_files([os.path.join(data, "diag_masks", split, n + ".npz") for n in names]),
+            "code_sha256": code, "grad_cam": cam, "decoder": decoder_info()}
+
+
+def loc_cache_path(folder, meta):
+    key = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()[:12]
+    return os.path.join(folder, f"loc_{meta['split']}.{key}.npz")
+
+
+def load_loc_cache(folder, meta):
+    """-> the cached arrays when a file with exactly this metadata exists, else None."""
+    f = loc_cache_path(folder, meta)
+    legacy = os.path.join(folder, f"loc_{meta['split']}.npz")
+    if os.path.exists(f):
+        z = np.load(f, allow_pickle=False)
+        if "meta" in z.files and json.loads(str(z["meta"])) == json.loads(json.dumps(meta)):
+            print(f"  [loc cache] verified, reused {f} (computed on {z['environment']})", flush=True)
+            return z
+        print(f"  [loc cache] {f} does not match its key; recomputing", flush=True)
+    elif os.path.exists(legacy):
+        print(f"  [loc cache] {legacy} has no metadata (unverified): kept, not used", flush=True)
+    return None
+
+
+def save_loc_cache(folder, meta, environment, **arrays):
+    f = loc_cache_path(folder, meta)
+    np.savez_compressed(f, meta=json.dumps(meta), environment=json.dumps(environment), **arrays)
+    print(f"  [loc cache] wrote {f}", flush=True)
+
+
 # ---------------------------------------------------------------- localisation (GPU)
 def localisation(data, runs_dir, run, split, names, masks, device="cuda", limit=0):
-    cache = os.path.join(runs_dir, run, f"loc_{split}.npz")
-    if os.path.exists(cache):
-        z = np.load(cache)
-        if (z["filenames"].astype(str) == names).all():
-            return z["hit"], z["mass"]
-    import cv2
-    import torch
-    from fashion_tagging.data.preprocess import timm_mean_std
-    from fashion_tagging.segb.data import SegBDataset, collate
-    from fashion_tagging.segb.model import SegB
+    pointer = os.path.join(runs_dir, run, "loc_source.txt")     # derived runs (mix_global): same maps as another run
+    if os.path.exists(pointer):
+        with open(pointer) as f:
+            run = f.read().strip()
     ck = os.path.join(runs_dir, run, "best.pt")
     if not os.path.exists(ck):
         return None
+    import torch
     st = torch.load(ck, map_location="cpu", weights_only=False)
     cfg = st["config"]
-    model = SegB(cfg["model"], False, 0.0, ratio=cfg["ratio"], min_k=cfg["min_k"])
+    meta = loc_meta("segb", ck, cfg["ratio"], cfg["min_k"],
+                    {"test_short": cfg["test_short"], "max_long": cfg["max_long"], "interpolation": "bilinear"},
+                    B_PADDING, data, split, names,
+                    sha_code(localisation, ["src/fashion_tagging/segb/model.py", "src/fashion_tagging/segb/data.py",
+                                            "src/fashion_tagging/segb/spec.py",
+                                            "src/fashion_tagging/data/preprocess.py"]))
+    z = load_loc_cache(os.path.join(runs_dir, run), meta)
+    if z is not None:
+        return z["hit"], z["mass"]
+    import cv2
+    from fashion_tagging.data.preprocess import timm_mean_std
+    from fashion_tagging.segb.data import SegBDataset, collate
+    from fashion_tagging.segb.model import SegB
+    model = SegB(cfg["model"], False, 0.0, ratio=cfg["ratio"], min_k=cfg["min_k"],
+                 activation=cfg.get("activation", "softmax"), global_head=cfg.get("global_w", 0) > 0,
+                 seg_kernel=cfg.get("seg_kernel", 1))
     model.load_state_dict(st["model"])
     dev = torch.device(device)
     model = model.to(dev).eval().to(memory_format=torch.channels_last)
@@ -161,6 +300,8 @@ def localisation(data, runs_dir, run, split, names, masks, device="cuda", limit=
     ratio = np.asarray(cfg["ratio"])
     hit = np.full((len(names), 27), np.nan, np.float32)
     mass = np.full((len(names), 27), np.nan, np.float32)
+    kk = np.zeros((len(names), 27), np.int32)
+    npos = np.zeros((len(names), 27), np.int32)
     bad_aspect = 0
     with torch.no_grad():
         for i, n in enumerate(names):
@@ -183,12 +324,14 @@ def localisation(data, runs_dir, run, split, names, masks, device="cuda", limit=
                 k = int(min(max(round(ratio[c] * nv), cfg["min_k"]), nv))
                 pc = pr[c].ravel()
                 top = np.argpartition(-pc, k - 1)[:k]
+                kk[i, c], npos[i, c] = k, int((pc > 0).sum())
                 hit[i, c] = cov.ravel()[top].mean()
                 mass[i, c] = pc[cov.ravel()].sum() / max(pc.sum(), 1e-9)
     if bad_aspect:
         print(f"  [loc {run} {split}] skipped {bad_aspect} masks whose aspect ratio does not match the image", flush=True)
     if not limit:                                         # a partial (--loc_limit) pass must not become the cache
-        np.savez_compressed(cache, filenames=names, hit=hit, mass=mass)
+        env = environment(dev.type, "fp16 autocast" if dev.type == "cuda" else "fp32")
+        save_loc_cache(os.path.join(runs_dir, run), meta, env, filenames=names, hit=hit, mass=mass, k=kk, npos=npos)
     return hit, mass
 
 
@@ -197,19 +340,25 @@ def localisation_cam(data, split, names, masks, ratio, min_k, device="cuda", lim
     stride 32, gapgmp). Class map = Grad-CAM of the class logit on each of the two pooled maps (ReLU of the
     gradient-weighted channel sum), bilinearly upsampled to the stride-4 grid of the padded input, summed over
     the two levels and cropped to the real image area. top-k uses the B runs' k (ratio[c] x cells, >= min_k).
-    Cached in <data>/baseline/loc_{split}.npz. 800, no flip, like the holdout / val predictions."""
-    cache = os.path.join(data, "baseline", f"loc_{split}.npz")
-    if os.path.exists(cache):
-        z = np.load(cache)
-        if (z["filenames"].astype(str) == names).all():
-            return z["hit"], z["mass"]
-    import cv2
+    Cached in <data>/baseline/ (verified cache, see the module docstring). 800, no flip, like the holdout / val
+    predictions."""
     import torch
+    ck = os.path.join(data, "baseline", "best.pt")
+    st = torch.load(ck, map_location="cpu", weights_only=False)
+    cfg = dict(st["config"])
+    meta = loc_meta("cnn_gradcam", ck, ratio, min_k,
+                    {"test_short": cfg.get("test_short") or 800, "max_long": cfg.get("max_long", 1333),
+                     "interpolation": cfg.get("interp") or "bilinear"},
+                    CNN_PADDING, data, split, names,
+                    sha_code(localisation_cam, ["scripts/train_hires.py", "src/fashion_tagging/data/preprocess.py"]),
+                    CNN_CAM)
+    z = load_loc_cache(os.path.join(data, "baseline"), meta)
+    if z is not None:
+        return z["hit"], z["mass"]
+    import cv2
     import torch.nn.functional as F
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     from train_hires import HiResDataset, build_hires_model, pad_collate, timm_mean_std, valid_mask, masked_pool
-    st = torch.load(os.path.join(data, "baseline", "best.pt"), map_location="cpu", weights_only=False)
-    cfg = dict(st["config"])
     assert cfg.get("head") == "linear_ms" and cfg.get("pool") == "gapgmp" and not cfg.get("ms_neck") \
         and not cfg.get("feat_norm"), "Grad-CAM path written for linear_ms / gapgmp without neck / feat_norm"
     model = build_hires_model(cfg, len(st["categories"]), False)
@@ -223,6 +372,8 @@ def localisation_cam(data, split, names, masks, ratio, min_k, device="cuda", lim
     short = cfg.get("test_short") or 800
     hit = np.full((len(names), 27), np.nan, np.float32)
     mass = np.full((len(names), 27), np.nan, np.float32)
+    kk = np.zeros((len(names), 27), np.int32)
+    npos = np.zeros((len(names), 27), np.int32)                  # cells of the real area with CAM > 0
     bad_aspect = 0
     for i, n in enumerate(names):
         if not masks[i] or (limit and i >= limit):
@@ -254,6 +405,7 @@ def localisation_cam(data, split, names, masks, ratio, min_k, device="cuda", lim
             pc = cam[0, 0, :vh, :vw].detach().float().cpu().numpy().ravel()
             k = int(min(max(round(ratio[c] * nv), min_k), nv))
             top = np.argpartition(-pc, k - 1)[:k]
+            kk[i, c], npos[i, c] = k, int((pc > 0).sum())
             hit[i, c] = cov.ravel()[top].mean()
             mass[i, c] = pc[cov.ravel()].sum() / max(pc.sum(), 1e-9)
         if (i + 1) % 500 == 0:
@@ -261,7 +413,8 @@ def localisation_cam(data, split, names, masks, ratio, min_k, device="cuda", lim
     if bad_aspect:
         print(f"  [loc baseline {split}] skipped {bad_aspect} masks whose aspect ratio does not match the image", flush=True)
     if not limit:
-        np.savez_compressed(cache, filenames=names, hit=hit, mass=mass)
+        env = environment(dev.type, "fp32")
+        save_loc_cache(os.path.join(data, "baseline"), meta, env, filenames=names, hit=hit, mass=mass, k=kk, npos=npos)
     return hit, mass
 
 
@@ -283,6 +436,12 @@ def stats(D, idx):
         out[f"{sp}/largeWG_AP"] = float(np.mean([wg[g] for g in LARGE]))
         sm = d["small"][i]
         out[f"{sp}/small_recall"] = float((p >= d["thr"])[sm].sum() / max(sm.sum(), 1))
+        out[f"{sp}/macroF1_05"] = macro_f1(y, p)
+        out[f"{sp}/small_recall05"] = float((p >= 0.5)[sm].sum() / max(sm.sum(), 1))
+        ap_s, at = small_pr(y, p, sm)
+        out[f"{sp}/small_AP"] = ap_s
+        for lv, v in at.items():
+            out[f"{sp}/small_prec@rec{lv:g}"] = v
         r = d["rank"][i]
         out[f"{sp}/small_rank"] = float(np.nanmean(r)) if np.isfinite(r).any() else np.nan
         if d.get("hit") is not None:
@@ -341,6 +500,11 @@ def main():
                 if a.loc and r == "baseline":
                     bc = json.load(open(os.path.join(a.runs_dir, next(q for q in runs if q != "baseline"),
                                                      "config.json")))
+                    for q in runs:                           # the CNN uses one k setting: warn if runs differ
+                        if q != "baseline":
+                            qc = json.load(open(os.path.join(a.runs_dir, q, "config.json")))
+                            if not (np.allclose(qc["ratio"], bc["ratio"]) and qc["min_k"] == bc["min_k"]):
+                                print(f"  [loc] WARNING: {q} uses a different k than the CNN's cells", flush=True)
                     res = localisation_cam(a.data, sp, names[sp], masks[sp], np.asarray(bc["ratio"]), bc["min_k"],
                                            a.device, a.loc_limit)
                 elif a.loc:
@@ -364,7 +528,8 @@ def main():
     keys = list(S[a.ref])
     for r in runs:
         keys += [k for k in S[r] if k not in keys]
-    report = {"ref": a.ref, "runs": {}}
+    report = {"ref": a.ref, "runs": {},                   # metrics from saved predictions + this machine's libraries
+              "report_environment": environment("cpu", "metrics only")}
     for r in runs:
         print(f"\n== {r}  (threshold {D[r]['holdout']['thr']:.2f})")
         rr = {}
@@ -409,6 +574,11 @@ def main():
             print(f"  -> 위치 ★ 개선 {loc_up or '-'} 하락 {loc_down or '-'} | micro AP 허용({NONINF:+.3f}) {ni} | "
                   f"작은 물체 ★ {fm(small)} | 헷갈리는 그룹 ★ 개선 {conf_up or '-'} 하락 {conf_down or '-'} | 판정: {verdict}")
             rr["verdict"] = verdict
+            print("  주 지표 (val 중심; 차이, ★ = 95% CI가 0 제외; 보정 없음, seed 변동 미반영)")
+            for sp in ("val", "holdout"):
+                print(f"    {sp:8s} " + " | ".join(
+                    f"{m} {rr[f'{sp}/{m}']['diff']:+.4f}{'*' if rr[f'{sp}/{m}']['star'] else ''}"
+                    if rr.get(f"{sp}/{m}", {}).get("diff") is not None else f"{m} -" for m in PRIMARY))
         report["runs"][r] = rr
     # crowd per class (>= 10 positives)
     if "crowd" in names:

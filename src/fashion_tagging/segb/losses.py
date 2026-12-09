@@ -34,6 +34,27 @@ def seg_ce(logp, t, v, gw, img_w):
     return per.mean()
 
 
+def seg_bce(seg, t, v, gw, img_w):
+    """Sigmoid counterpart of seg_ce (ablation): per cell, soft BCE summed over the garment classes of a group
+    ("none" has no output), with the same cell weight sum_c t_c w_c, valid mask and per-image mean as seg_ce.
+    seg [B, 31, h, w] raw logits."""
+    num = t.new_zeros(t.shape[0])
+    den = t.new_zeros(t.shape[0])
+    s = 0
+    for gi, n in enumerate(GROUP_SIZES):
+        cw = (t[:, s:s + n] * gw[gi][None, :, None, None]).sum(1)
+        bce = F.binary_cross_entropy_with_logits(seg[:, s + 1:s + n], t[:, s + 1:s + n], reduction="none").sum(1)
+        m = v[:, gi].float()
+        num = num + (bce * cw * m).flatten(1).sum(1)
+        den = den + m.flatten(1).sum(1)
+        s += n
+    has = den > 0
+    if not bool(has.any()):
+        return t.sum() * 0.0
+    per = num[has] / den[has] * img_w[has]
+    return per.mean()
+
+
 def seg_dice(logp, t, hard, img_w):
     """Soft Dice per class over the GT-supervised cells (hard), only for classes present in the target."""
     s, terms = 0, []

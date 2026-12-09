@@ -5,9 +5,14 @@
 
 Batch mix per epoch: every Fashionpedia train_inner image once (80%) + COCO person photos (10%) + external (5%)
 + empty photos (5%). Loss = tag BCE (+ teacher KD on Fashionpedia) + lam * (seg CE + seg Dice)
-+ part_w * lam * (part BCE + part Dice). Tags come only from the segmentation map (ratio top-k).
++ part_w * (part BCE + part Dice). lam and part_w are independent weights (until 2026-12-09 the part term was
+part_w * lam, so to repeat an earlier run with lam != 1 pass --part_w 0.5*lam). Tags come only from the segmentation map (ratio top-k).
 Outputs in <out_dir>/<exp_id>/: best.pt (EMA, best holdout macro F1 @0.5), last.pt, history.csv,
 preds_{holdout,val,neg_holdout,crowd}.npz (logits = logit of the pooled probability), summary.json.
+grad_norm.csv logs, per optimizer update, the total gradient norm before clipping, whether it was clipped and
+whether AMP skipped the update; history.csv carries the per-epoch statistics (logging only). --save_raw also
+stores the non-EMA weights of the same epochs as best.pt / last.pt (best_raw.pt / last_raw.pt).
+With --global_w > 0 an auxiliary global tag head is trained too; its scores go to preds_*_global.npz.
 """
 import argparse
 import csv
@@ -31,7 +36,7 @@ from fashion_tagging.data.labels import load_split  # noqa: E402
 from fashion_tagging.data.preprocess import color_stats, timm_mean_std  # noqa: E402
 from fashion_tagging.evaluation.metrics import compute_metrics, save_predictions  # noqa: E402
 from fashion_tagging.segb.data import KIND_ID, SegBDataset, collate  # noqa: E402
-from fashion_tagging.segb.losses import group_weights, part_loss, region_ce, seg_ce, seg_dice, tag_loss  # noqa: E402
+from fashion_tagging.segb.losses import group_weights, part_loss, region_ce, seg_bce, seg_ce, seg_dice, tag_loss  # noqa: E402
 from fashion_tagging.segb.model import SegB  # noqa: E402
 
 PARAM_LIMIT = 50_000_000
@@ -45,9 +50,14 @@ def parse_args(argv=None):
     ap.add_argument("--out_dir", default=None)
     ap.add_argument("--model", default="convnext_tiny.dinov3_lvd1689m")
     # loss (user decisions)
-    ap.add_argument("--lam", type=float, default=1.0, help="seg loss weight vs tag loss")
+    ap.add_argument("--lam", type=float, default=1.0, help="lambda_seg: weight of seg (CE + Dice) vs tag loss")
+    ap.add_argument("--activation", default="softmax", choices=["softmax", "sigmoid"],
+                    help="cell output: group softmax (+ CE) or per-class sigmoid (+ BCE), ablation")
+    ap.add_argument("--seg_kernel", type=int, default=1, choices=[1, 3], help="kernel of the garment-map head")
+    ap.add_argument("--global_w", type=float, default=0.0,
+                    help="auxiliary global head on stages 3+4: weight of its tag BCE (+KD); 0 = no head")
     ap.add_argument("--coco_seg_w", type=float, default=1.0, help="extra seg weight on COCO person photos")
-    ap.add_argument("--part_w", type=float, default=0.5, help="part loss = part_w x lam x (BCE + Dice)")
+    ap.add_argument("--part_w", type=float, default=0.5, help="lambda_part: weight of part (BCE + Dice); not multiplied by --lam")
     ap.add_argument("--cw_cap", type=float, default=10.0, help="class weight = sqrt(n_max / n_c), capped")
     ap.add_argument("--none_w", type=float, default=1.0)
     ap.add_argument("--distill_alpha", type=float, default=0.5)
@@ -88,6 +98,8 @@ def parse_args(argv=None):
     ap.add_argument("--drop_path", type=float, default=0.1)
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--ema", type=float, default=0.9995, help="0 = off")
+    ap.add_argument("--save_raw", action="store_true",
+                    help="also save the non-EMA weights: best_raw.pt / last_raw.pt, same epochs as best.pt / last.pt")
     ap.add_argument("--warmup_iters", type=int, default=2000)
     ap.add_argument("--warmup_ratio", type=float, default=0.001)
     ap.add_argument("--milestones", type=float, nargs="*", default=[2 / 3, 11 / 12])
@@ -152,19 +164,68 @@ def load_teacher(npz, names, shift):
     return out, len(hit)
 
 
+class GradNormLog:
+    """Record of the pre-clipping total gradient norm of every optimizer update (the value clip_grad_norm_
+    returns; it never changes the gradients itself). clipped = clip_grad_norm_ scaled the gradients down
+    (max_norm / (norm + 1e-6) < 1) in an update that was applied. Skipped (AMP overflow) updates are listed
+    but left out of the norm statistics."""
+    FIELDS = ("epoch", "update", "grad_norm", "clipped", "amp_skipped")
+
+    def __init__(self, path, clip):
+        self.path, self.clip, self.rows = path, clip, []
+
+    def add(self, epoch, update, norm, was_skipped):
+        clipped = not was_skipped and norm > self.clip - 1e-6
+        self.rows.append((epoch, update, norm, int(clipped), int(was_skipped)))
+
+    def epoch_stats(self, epoch):
+        rows = [r for r in self.rows if r[0] == epoch]
+        norms = np.array([r[2] for r in rows if not r[4]], np.float64)
+        clipped = sum(r[3] for r in rows)
+        stat = lambda f: float(f(norms)) if len(norms) else float("nan")
+        return {"grad_updates": len(norms), "grad_clipped": clipped,
+                "grad_clip_rate": clipped / len(norms) if len(norms) else float("nan"),
+                "grad_norm_mean": stat(np.mean), "grad_norm_median": stat(np.median),
+                "grad_norm_p95": stat(lambda v: np.percentile(v, 95)), "grad_norm_max": stat(np.max),
+                "grad_skipped": sum(r[4] for r in rows)}
+
+    def write(self):
+        with open(self.path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(self.FIELDS)
+            w.writerows(self.rows)
+
+
+def save_checkpoints(out, state, raw_model, is_best):
+    """last.pt (and best.pt when is_best) from `state` (the evaluated, i.e. EMA, weights); with raw_model also
+    last_raw.pt / best_raw.pt holding that model's own weights at the same epoch."""
+    states = [("", state)]
+    if raw_model is not None:
+        states.append(("_raw", dict(state, model=raw_model.state_dict(), weights="raw")))
+    for suffix, st in states:
+        torch.save(st, os.path.join(out, f"last{suffix}.pt"))
+        if is_best:
+            torch.save(st, os.path.join(out, f"best{suffix}.pt"))
+
+
 @torch.no_grad()
 def predict(model, loader, device, use_amp, n):
+    """-> (map tag probabilities [n, 27], global head probabilities [n, 27] or None)."""
     model.eval()
     out = np.zeros((n, 27), np.float32)
+    glob = None
     seen = np.zeros(n, bool)
     for b in loader:
         x = b["x"].to(device, non_blocking=True).contiguous(memory_format=torch.channels_last)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             o = model(x, b["sizes"].to(device))
         out[b["idx"].numpy()] = o["tags"].float().cpu().numpy()
+        if "global" in o:
+            glob = np.zeros((n, 27), np.float32) if glob is None else glob
+            glob[b["idx"].numpy()] = torch.sigmoid(o["global"].float()).cpu().numpy()
         seen[b["idx"].numpy()] = True
     assert seen.all()
-    return out
+    return out, glob
 
 
 def main(argv=None):
@@ -173,6 +234,7 @@ def main(argv=None):
     D = a.data
     out = os.path.join(a.out_dir or os.path.join(os.path.dirname(D), "runs_segb"), a.exp_id)
     assert not os.path.exists(os.path.join(out, "summary.json")), f"{out} finished; use a new --exp_id"
+    assert a.ema or not a.save_raw, "--save_raw needs EMA (without it best.pt already holds the raw weights)"
     os.makedirs(out, exist_ok=True)
     device = torch.device("cuda")
     use_amp = not a.no_amp
@@ -268,7 +330,9 @@ def main(argv=None):
                     for k, (p, y, n) in evals.items()}
 
     # ---------------- model / optimiser
-    model = SegB(a.model, True, a.drop_path, ratio=ratio, min_k=a.min_k).to(device).to(memory_format=torch.channels_last)
+    model = SegB(a.model, True, a.drop_path, ratio=ratio, min_k=a.min_k,
+                 activation=a.activation, global_head=a.global_w > 0,
+                 seg_kernel=a.seg_kernel).to(device).to(memory_format=torch.channels_last)
     n_params = sum(p.numel() for p in model.parameters())
     assert n_params <= PARAM_LIMIT, f"{n_params:,} parameters exceed 50M"
     head_ids = {id(p) for p in model.head_parameters()}
@@ -288,6 +352,7 @@ def main(argv=None):
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     cw = torch.as_tensor(class_w, dtype=torch.float32, device=device)
     gw = group_weights(cw, a.none_w)
+    assert not (a.rc_w and a.activation == "sigmoid"), "region consistency loss assumes group softmax"
     cfg = dict(vars(a), params_total=n_params, total_updates=total, per_epoch=per, n_fp=n_fp, n_coco=len(coco),
                n_ext=len(ext), n_empty=len(empty), class_w=class_w.tolist(), ratio=ratio.tolist(),
                torch=str(torch.__version__))
@@ -297,12 +362,13 @@ def main(argv=None):
     history, best, best_epoch, step, skipped = [], -1.0, 0, 0, 0
     t_start = time.perf_counter()
     stop = False
+    glog = GradNormLog(os.path.join(out, "grad_norm.csv"), a.clip)
     for epoch in range(1, a.epochs + 1):
         model.train()
         sampler.set_epoch(epoch)
         n_batches = len(sampler)
         opt.zero_grad(set_to_none=True)
-        acc = {k: 0.0 for k in ("loss", "tag", "ce", "dice", "part", "rc")}
+        acc = {k: 0.0 for k in ("loss", "tag", "ce", "dice", "part", "rc", "glob")}
         seen, t0, tl = 0, time.perf_counter(), time.perf_counter()
         for bi, b in enumerate(train_loader):
             x = b["x"].to(device, non_blocking=True).contiguous(memory_format=torch.channels_last)
@@ -312,26 +378,33 @@ def main(argv=None):
             img_w = torch.where(g["kind"] == KIND_ID["coco"], torch.full_like(g["y"][:, 0], a.coco_seg_w),
                                 torch.ones_like(g["y"][:, 0]))
             l_tag = tag_loss(o["tags"], g["y"], g["soft"], cw, a.distill_alpha)
-            l_ce = seg_ce(o["logp"], g["t"], g["v"], gw, img_w)
+            l_ce = seg_ce(o["logp"], g["t"], g["v"], gw, img_w) if a.activation == "softmax" \
+                else seg_bce(o["seg"], g["t"], g["v"], gw, img_w)
             l_dice = seg_dice(o["logp"], g["t"], g["hard"], img_w)
             l_part = part_loss(o["part"], g["pt"], g["pv"])
             l_rc = region_ce(o["seg"], g["t"], g["kind"] == KIND_ID["fp"], a.rc_groups, cw, a.rc_thr, a.rc_min) \
                 if a.rc_w else o["seg"].sum() * 0.0
-            loss = l_tag + a.lam * (l_ce + l_dice + a.rc_w * l_rc) + a.part_w * a.lam * l_part
-            assert torch.isfinite(loss), f"non-finite loss: tag {l_tag.item()} ce {l_ce.item()} dice {l_dice.item()} part {l_part.item()} rc {l_rc.item()}"
+            l_glob = tag_loss(torch.sigmoid(o["global"].float()), g["y"], g["soft"], cw, a.distill_alpha) \
+                if a.global_w else o["seg"].sum() * 0.0
+            loss = l_tag + a.lam * (l_ce + l_dice + a.rc_w * l_rc) + a.part_w * l_part + a.global_w * l_glob
+            assert torch.isfinite(loss), f"non-finite loss: tag {l_tag.item()} ce {l_ce.item()} dice {l_dice.item()} part {l_part.item()} rc {l_rc.item()} glob {l_glob.item()}"
             scaler.scale(loss / a.accum).backward()
-            for k, v in (("loss", loss), ("tag", l_tag), ("ce", l_ce), ("dice", l_dice), ("part", l_part), ("rc", l_rc)):
+            for k, v in (("loss", loss), ("tag", l_tag), ("ce", l_ce), ("dice", l_dice), ("part", l_part), ("rc", l_rc), ("glob", l_glob)):
                 acc[k] += float(v.item()) * len(x)
             seen += len(x)
             if (bi + 1) % a.accum == 0 or bi + 1 == n_batches:
                 scaler.unscale_(opt)
+                norm = None
                 if a.clip:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)
+                    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)     # returns the norm before
                 before = scaler.get_scale()
                 scaler.step(opt)
                 scaler.update()
                 opt.zero_grad(set_to_none=True)
-                if use_amp and scaler.get_scale() < before:
+                was_skipped = use_amp and scaler.get_scale() < before
+                if norm is not None:
+                    glog.add(epoch, step + (0 if was_skipped else 1), float(norm), was_skipped)
+                if was_skipped:
                     skipped += 1
                     continue
                 sched.step()
@@ -347,23 +420,27 @@ def main(argv=None):
                     stop = True
                     break
         train_sec = time.perf_counter() - t0
-        ph = predict(eval_model, eval_loaders["holdout"], device, use_amp, len(evals["holdout"][0]))
+        ph, _ = predict(eval_model, eval_loaders["holdout"], device, use_amp, len(evals["holdout"][0]))   # map only
         yh = evals["holdout"][1]
         m = compute_metrics(yh, ph >= 0.5)
         rowh = dict(epoch=epoch, **{f"train_{k}": v / max(1, seen) for k, v in acc.items()},
                     holdout_micro=m["micro_f1"], holdout_macro=m["macro_f1"], holdout_image=m["image_f1"],
                     holdout_microAP=micro_ap(yh, ph), lr_backbone=opt.param_groups[0]["lr"],
-                    lr_decoder=opt.param_groups[1]["lr"], updates=step, amp_skipped=skipped, train_sec=round(train_sec, 1))
+                    lr_decoder=opt.param_groups[1]["lr"], updates=step, amp_skipped=skipped, train_sec=round(train_sec, 1),
+                    **glog.epoch_stats(epoch))
+        glog.write()
         history.append(rowh)
         state = {"model": eval_model.state_dict(), "epoch": epoch, "config": cfg, "categories": cats}
-        torch.save(state, os.path.join(out, "last.pt"))
-        if m["macro_f1"] > best:
+        is_best = m["macro_f1"] > best
+        if is_best:
             best, best_epoch = m["macro_f1"], epoch
-            torch.save(state, os.path.join(out, "best.pt"))
+        save_checkpoints(out, state, model if a.save_raw else None, is_best)
         with open(os.path.join(out, "history.csv"), "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rowh)); w.writeheader(); w.writerows(history)
         print(f"epoch {epoch}: loss {rowh['train_loss']:.4f} holdout macro {m['macro_f1']:.4f} micro {m['micro_f1']:.4f} "
-              f"microAP {rowh['holdout_microAP']:.4f} best {best_epoch} ({train_sec / 60:.1f} min)", flush=True)
+              f"microAP {rowh['holdout_microAP']:.4f} best {best_epoch} ({train_sec / 60:.1f} min) | grad norm median "
+              f"{rowh['grad_norm_median']:.3f} p95 {rowh['grad_norm_p95']:.3f} clipped {rowh['grad_clip_rate']:.1%}",
+              flush=True)
         if stop:
             break
 
@@ -372,8 +449,10 @@ def main(argv=None):
                "train_minutes": round((time.perf_counter() - t_start) / 60, 1), "amp_skipped": skipped}
     for split, (ps, y, names) in evals.items():
         t0 = time.perf_counter()
-        p = predict(eval_model, eval_loaders[split], device, use_amp, len(ps))
+        p, pg = predict(eval_model, eval_loaders[split], device, use_amp, len(ps))
         save_predictions(os.path.join(out, f"preds_{split}.npz"), names, y, logit(p), cats)
+        if pg is not None:
+            save_predictions(os.path.join(out, f"preds_{split}_global.npz"), names, y, logit(pg), cats)
         pr = p >= 0.5
         if split == "neg_holdout":
             summary[split] = {"empty": float((~pr.any(1)).mean()), "pred_per_image": float(pr.sum(1).mean())}
